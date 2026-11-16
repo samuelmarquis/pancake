@@ -1100,6 +1100,14 @@ public final class Engine {
             } ?? "?"
             outs.append("\(uid): wrote=\(String(format: "%.3f", peak)) running=\(running)")
         }
+        for bundleID in taps.keys.sorted() {
+            let peak = layout.inputs[bundleID]?.first.map { pk_context_input_peak(rt, UInt32($0.buffer)) } ?? 0
+            outs.append("tap \(bundleID): read=\(String(format: "%.3f", peak))")
+        }
+        if let slot = layout.outputs[configuration.programUID]?.first {
+            let peak = pk_context_output_peak(rt, UInt32(slot.buffer))
+            outs.append("program: wrote=\(String(format: "%.3f", peak))")
+        }
         let aggRunning = (try? agg.id.getProperty(.init(kAudioDevicePropertyDeviceIsRunning), as: UInt32.self)) ?? 9
         Log.debug("health: cycles=\(cycles) (+\(cycles &- watchdogLastCycles)) hub=\(String(format: "%.3f", hubPeak)) agg=\(agg.id) running=\(aggRunning) subs=\(agg.fullSubDeviceList.count) | \(outs.joined(separator: "; "))")
 

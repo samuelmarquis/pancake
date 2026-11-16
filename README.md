@@ -125,6 +125,24 @@ make build                  # → .build/debug/pancake
 make test                   # unit tests (passes the flags CLT needs for swift-testing)
 ```
 
+### Screen-share video works, but audio is silent
+
+Check `~/Library/Logs/pancake.log`: health lines include each app tap's input
+peak and `program: wrote=…`. With a source playing, compare those to:
+
+```sh
+.build/debug/pancake probe-aggregate "Pancake Program" "Pancake Stage" --run 5
+```
+
+If the engine writes nonzero Program audio but both probe inputs remain zero,
+check the sample rates in the probe and the engine's `running: … @…Hz` log.
+On 2026-11-15, the engine ran at 48 kHz while the Pancake driver's devices were
+at 44.1 kHz; restoring Pancake to 48 kHz immediately restored Program, Stage,
+and Discord audio. The listeners confirmed recovery without restarting Discord.
+Use Audio MIDI Setup to match Pancake's rate to the engine's current rate.
+The four Pancake devices currently share one driver sample rate. This is a
+manual recovery, not automatic rate reconciliation.
+
 ## Layout
 
 ```
