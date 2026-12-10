@@ -87,6 +87,17 @@ the live tap, same UUID, so the aggregate never notices): helpers spawning, the 
 relaunching — no rebuild, no glitch. Only "an app we wanted but couldn't tap is now running" rebuilds.
 The engine listens to `kAudioHardwarePropertyProcessObjectList` for all of this.
 
+**"All apps except…"** (`NodeKind.apps(id:except:)`, node id `apps:<uuid>`) is the negative source: one
+*global* tap (`CATapDescription(stereoGlobalTapButExcludeProcesses:)`, `ProcessTap.Target.allExcept`)
+that leaves out the listed apps' families **and always pancake's own processes** (the app, the Stage, and
+this process by pid — a global tap that heard pancake would re-capture what it just wrote to Program:
+feedback). A global tap does *not* fight per-app taps of the same processes (measured 2026-12-09, either
+creation order). Taps are keyed by `ProcessTap.key` — bundle id for an app tap, node id for this one —
+in the engine's tap table and the channel layout. The exclusion list isn't topology
+(`Node.topologyShape`): `Engine.apply` re-points the live tap in place and swaps the matrix, so editing
+it mid-stream never rebuilds; an excluded app's newly spawned helper is caught by the same
+process-list reconcile that keeps app taps current.
+
 **Recorders** are sink nodes that aren't devices (`NodeKind.recorder`). A route whose `out_buffer`
 carries `PK_REC_FLAG` targets a `pk_context` recorder slot instead of an aggregate output stream; the
 IOProc mixes it into a preallocated stereo scratch and, while armed, `memcpy`s it into a lock-free
@@ -299,6 +310,14 @@ ever need to bounce coreaudiod by hand, use the two-name `killall`.
   "Sound" with the explanation as hover text. Report only, never rewrite the rate: that would fight the
   DAW, and changing a rate under a running set is the spooky behaviour the owner has ruled out.
   Verified by setting Pancake to 44.1 kHz with Live closed: warned on the next tick, cleared on 48.
+- **"All apps except…", verified live (2026-12-09).** Silent test signal: a throwaway bundled app
+  (`com.pancake.test.toneplayer`) rendering a 1234 Hz tone at 0.1 into **Pancake Stage** — nothing
+  listens there while the Stage is closed, but a process tap hears it — measured by Goertzel at 1234 Hz.
+  CLI `pancake record --source apps` → 0.1000; `apps-except:com.pancake.test.toneplayer` → 0.0000. In the
+  app, an `apps` node wired into Program: `probe-aggregate "Pancake Program"` read 0.100 (steady — no
+  feedback through pancake's own output), 0.000 after excluding the tone app, 0.100 after un-excluding,
+  both edits logged "(in place)" + "matrix swapped (exclusions changed)", no rebuild. (Don't test with
+  audible tones while the owner is listening to music.)
 - **What running costs when nothing is playing, measured 2026-10-01.** The engine's IO never stops,
   and coreaudiod pays for it: 1.6% with no pancake, 9.8% for an aggregate of *just the built-in
   speakers* (the speaker DSP runs whenever the speakers do), 11.4% adding the built-in mic, 14.9%

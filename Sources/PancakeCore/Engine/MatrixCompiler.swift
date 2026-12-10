@@ -66,7 +66,8 @@ public enum MatrixCompiler {
             switch node.kind {
             case .hub: return layout.inputs[hubUID]
             case .input(let uid): return layout.inputs[uid]
-            case .tap(let bundleID): return layout.inputs[bundleID]   // taps are keyed by bundle id
+            case .tap(let bundleID): return layout.inputs[bundleID]   // app taps are keyed by bundle id
+            case .apps: return layout.inputs[node.id.rawValue]         // all-apps taps by node id
             case .bus: return busSlotsFor(node)
             case .mic, .output, .recorder, .program: return nil
             }
@@ -81,7 +82,7 @@ public enum MatrixCompiler {
                 let base = Int(PK_REC_FLAG) | slot
                 return (0..<Int(PK_REC_CHANNELS)).map { ChannelLayout.Slot(buffer: base, channel: $0) }
             case .bus: return busSlotsFor(node)
-            case .hub, .input, .tap: return nil
+            case .hub, .input, .tap, .apps: return nil
             }
         }
 

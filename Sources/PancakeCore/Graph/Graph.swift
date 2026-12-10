@@ -38,11 +38,18 @@ public enum NodeKind: Hashable, Codable {
     /// an intermediate buffer, processed there (compressor, trim — see `BusParams`), and the result
     /// fans out to whatever the bus is wired to. `id` is stable so its parameters persist.
     case bus(id: String)
+    /// "All apps except…": every process's output audio *but* these apps' (by bundle id, each with
+    /// its helper family), as one stereo source. One global process tap that excludes them, kept
+    /// current in place as their processes come and go — so "everything but Discord and Zoom" is one
+    /// node instead of a tap per app that has to be added by hand whenever something new plays.
+    /// pancake's own processes are always excluded too (it would feed back). `except` is not
+    /// topology: editing it re-points the live tap, no rebuild. `id` is stable so there can be several.
+    case apps(id: String, except: [String])
 
     /// Has an output port (something can be wired *from* it).
     public var isSource: Bool {
         switch self {
-        case .hub, .input, .tap, .bus: return true
+        case .hub, .input, .tap, .bus, .apps: return true
         case .mic, .output, .recorder, .program: return false
         }
     }
@@ -50,7 +57,7 @@ public enum NodeKind: Hashable, Codable {
     public var isSink: Bool {
         switch self {
         case .mic, .output, .recorder, .program, .bus: return true
-        case .hub, .input, .tap: return false
+        case .hub, .input, .tap, .apps: return false
         }
     }
 
@@ -58,13 +65,13 @@ public enum NodeKind: Hashable, Codable {
     public var deviceUID: String? {
         switch self {
         case .input(let uid), .output(let uid): return uid
-        case .hub, .mic, .tap, .recorder, .program, .bus: return nil
+        case .hub, .mic, .tap, .recorder, .program, .bus, .apps: return nil
         }
     }
 
     // Hand-written Codable so the config file reads as {"type":"output","device":"…"} rather
     // than Swift's synthesized {"output":{"deviceUID":"…"}}.
-    private enum CodingKeys: String, CodingKey { case type, device, bundle, id }
+    private enum CodingKeys: String, CodingKey { case type, device, bundle, id, except }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -78,6 +85,8 @@ public enum NodeKind: Hashable, Codable {
         case "recorder": self = .recorder(id: try c.decode(String.self, forKey: .id))
         case "program": self = .program
         case "bus": self = .bus(id: try c.decode(String.self, forKey: .id))
+        case "apps": self = .apps(id: try c.decode(String.self, forKey: .id),
+                                  except: try c.decodeIfPresent([String].self, forKey: .except) ?? [])
         default: throw DecodingError.dataCorruptedError(forKey: .type, in: c, debugDescription: "unknown node type \(type)")
         }
     }
@@ -93,6 +102,8 @@ public enum NodeKind: Hashable, Codable {
         case .recorder(let id): try c.encode("recorder", forKey: .type); try c.encode(id, forKey: .id)
         case .program: try c.encode("program", forKey: .type)
         case .bus(let id): try c.encode("bus", forKey: .type); try c.encode(id, forKey: .id)
+        case .apps(let id, let except):
+            try c.encode("apps", forKey: .type); try c.encode(id, forKey: .id); try c.encode(except, forKey: .except)
         }
     }
 }
@@ -148,6 +159,16 @@ public struct Node: Hashable, Codable, Identifiable {
     public static func tap(_ bundleID: String, label: String? = nil) -> Node { Node(id: NodeID("tap:" + bundleID), kind: .tap(bundleID: bundleID), label: label) }
     public static func recorder(id: String = UUID().uuidString, label: String? = nil) -> Node { Node(id: NodeID("rec:" + id), kind: .recorder(id: id), label: label) }
     public static func bus(id: String = UUID().uuidString, label: String? = nil) -> Node { Node(id: NodeID("bus:" + id), kind: .bus(id: id), label: label) }
+    public static func apps(id: String = UUID().uuidString, except: [String] = [], label: String? = nil) -> Node {
+        Node(id: NodeID("apps:" + id), kind: .apps(id: id, except: except), label: label)
+    }
+
+    /// The node as topology sees it: an "all apps except" node's exclusions aren't topology (the
+    /// engine re-points the live tap in place), so they're blanked here.
+    var topologyShape: Node {
+        guard case .apps(let id, _) = kind else { return self }
+        return Node(id: self.id, kind: .apps(id: id, except: []), label: label)
+    }
 }
 
 public struct Port: Hashable, Codable, CustomStringConvertible {
@@ -310,6 +331,21 @@ public struct Graph: Hashable, Codable {
         if let i = nodes.firstIndex(where: { $0.id == node.id }) { nodes[i] = node } else { nodes.append(node) }
     }
 
+    /// Set the apps an "all apps except" node leaves out (bundle ids; order kept, duplicates dropped).
+    /// Not topology — the engine re-points the live tap in place.
+    public mutating func setExclusions(_ id: NodeID, _ bundleIDs: [String]) {
+        guard let i = nodes.firstIndex(where: { $0.id == id }), case .apps(let aid, _) = nodes[i].kind else { return }
+        var seen = Set<String>()
+        nodes[i].kind = .apps(id: aid, except: bundleIDs.filter { seen.insert($0).inserted })
+    }
+
+    /// Exclusion lists of every "all apps except" node, keyed by node id.
+    public var exclusionsByNode: [NodeID: [String]] {
+        var out: [NodeID: [String]] = [:]
+        for n in nodes { if case .apps(_, let except) = n.kind { out[n.id] = except } }
+        return out
+    }
+
     public mutating func remove(_ id: NodeID) {
         nodes.removeAll { $0.id == id }
         links.removeAll { $0.from.node == id || $0.to.node == id }
@@ -417,7 +453,7 @@ public struct Graph: Hashable, Codable {
 
     /// True when the two graphs differ in anything other than gains — i.e. the aggregate must be rebuilt.
     public func hasSameTopology(as other: Graph) -> Bool {
-        Set(nodes) == Set(other.nodes)
+        Set(nodes.map(\.topologyShape)) == Set(other.nodes.map(\.topologyShape))
             && Set(links.map { LinkShape($0) }) == Set(other.links.map { LinkShape($0) })
     }
 

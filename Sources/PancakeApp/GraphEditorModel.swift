@@ -60,6 +60,7 @@ enum GraphPalette {
         case .input: return Color(red: 0.30, green: 0.62, blue: 0.98)   // input blue
         case .output: return Color(red: 0.20, green: 0.78, blue: 0.66)  // output teal
         case .tap: return Color(red: 0.38, green: 0.80, blue: 0.42)     // app green
+        case .apps: return Color(red: 0.62, green: 0.86, blue: 0.30)    // all-apps lime (kin to app green)
         case .recorder: return Color(red: 0.92, green: 0.30, blue: 0.33) // record red
         case .bus: return Color(red: 0.93, green: 0.78, blue: 0.28)     // mix-bus gold
         }
@@ -189,7 +190,7 @@ final class GraphEditorModel: ObservableObject {
 
     private func channelCount(id: NodeID, kind: NodeKind) -> Int {
         switch kind {
-        case .hub, .mic, .program, .tap, .recorder, .bus: return 2
+        case .hub, .mic, .program, .tap, .recorder, .bus, .apps: return 2
         case .output(let uid):
             if let d = app.device(forUID: uid) { return min(16, max(2, d.outputChannels)) }
             return inferredChannels(id: id)
@@ -210,7 +211,7 @@ final class GraphEditorModel: ObservableObject {
 
     private func isPresent(kind: NodeKind) -> Bool {
         switch kind {
-        case .hub, .mic, .program, .recorder, .bus: return true
+        case .hub, .mic, .program, .recorder, .bus, .apps: return true
         case .output(let uid), .input(let uid): return app.device(forUID: uid) != nil
         case .tap(let b): return NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == b }
         }
@@ -225,6 +226,7 @@ final class GraphEditorModel: ObservableObject {
         case .tap(let b): return label ?? b
         case .recorder: return label ?? "Recorder"
         case .bus: return label ?? "Bus"
+        case .apps: return label ?? "All apps"
         }
     }
 
@@ -239,6 +241,7 @@ final class GraphEditorModel: ObservableObject {
         case .tap: return "process tap"
         case .recorder: return "capture to disk"
         case .bus: return "summing bus"
+        case .apps: return "global process tap"
         }
     }
 
@@ -319,11 +322,12 @@ final class GraphEditorModel: ObservableObject {
     func addTapAtCursor(_ a: TappableApp)    { pendingPlacement = originForSpawn(); app.addTapNode(a) }
     func addRecorder(atCursor: Bool)         { if atCursor { pendingPlacement = originForSpawn() }; app.addRecorderNode() }
     func addBus(atCursor: Bool)              { if atCursor { pendingPlacement = originForSpawn() }; app.addBusNode() }
+    func addAllApps(atCursor: Bool)          { if atCursor { pendingPlacement = originForSpawn() }; app.addAllAppsNode() }
 
     private func nodeOrder(_ a: GNode, _ b: GNode) -> Bool {
         func rank(_ n: GNode) -> Int {
             if n.isPermanent { return 0 }
-            switch n.kind { case .input, .output: return 1; case .tap: return 2; case .bus: return 4; default: return 3 }
+            switch n.kind { case .input, .output: return 1; case .tap, .apps: return 2; case .bus: return 4; default: return 3 }
         }
         if rank(a) != rank(b) { return rank(a) < rank(b) }
         return a.title.localizedCaseInsensitiveCompare(b.title) == .orderedAscending

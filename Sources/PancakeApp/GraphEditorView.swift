@@ -142,6 +142,7 @@ private struct GraphCanvas: View {
         switch node.kind {
         case .recorder: RecorderCard(editor: editor, node: node, hovered: editor.hoveredNode == node.id)
         case .bus: BusCard(app: app, editor: editor, node: node, hovered: editor.hoveredNode == node.id)
+        case .apps: AllAppsCard(app: app, node: node, hovered: editor.hoveredNode == node.id)
         default: NodeCard(node: node, hovered: editor.hoveredNode == node.id)
         }
     }
@@ -525,6 +526,122 @@ private struct BusCard: View {
     }
 }
 
+/// "All apps except…": the usual card, but its second line says what's left out, and the slider
+/// button opens the exclusion list. Edits re-point the live tap in place — no rebuild.
+private struct AllAppsCard: View {
+    @ObservedObject var app: AppModel
+    let node: GNode
+    let hovered: Bool
+    @State private var editing = false
+
+    private var color: Color { GraphPalette.color(for: node.kind) }
+    private var except: [String] {
+        if case .apps(_, let e)? = app.graph.node(node.id)?.kind { return e } else { return [] }
+    }
+    private var summary: String {
+        let names = except.map(app.appName)
+        switch names.count {
+        case 0: return "every app · nothing left out"
+        case 1, 2: return "except " + names.joined(separator: ", ")
+        default: return "except \(names[0]), \(names[1]) +\(names.count - 2)"
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                Circle().fill(color.opacity(0.9))
+                Image(systemName: "square.grid.2x2.fill").font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
+            }
+            .frame(width: 30, height: 30)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(node.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(summary)
+                        .font(.system(size: 10))
+                        .foregroundStyle(except.isEmpty ? Color.orange : .secondary)
+                        .lineLimit(1)
+                        .help(except.isEmpty ? "Captures every app. Wired into Pancake Program or Pancake Mic, that includes the call app's own audio — leave it out."
+                                             : "Leaves out " + except.map(app.appName).joined(separator: ", "))
+                    Spacer(minLength: 0)
+                    Button { editing.toggle() } label: {
+                        Image(systemName: "slider.horizontal.3").font(.system(size: 12)).foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Choose which apps to leave out")
+                    .popover(isPresented: $editing, arrowEdge: .bottom) {
+                        ExclusionEditor(app: app, node: node.id, title: node.title)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(width: GraphGeom.nodeWidth, height: GraphGeom.nodeHeight, alignment: .leading)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: GraphGeom.cornerRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: GraphGeom.cornerRadius, style: .continuous)
+                .stroke(hovered ? color : Color.primary.opacity(0.10), lineWidth: hovered ? 1.8 : 1)
+        )
+        .overlay(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 2).fill(color)
+                .frame(width: 3.5, height: GraphGeom.nodeHeight - 18).padding(.leading, 4).opacity(0.9)
+        }
+        .shadow(color: .black.opacity(0.18), radius: 7, y: 3)
+    }
+}
+
+/// The exclusion list: every app currently left out (running or not) plus every tappable app that's
+/// running now, each a checkbox. Left-out apps sort first so the list reads as the rule it is.
+private struct ExclusionEditor: View {
+    @ObservedObject var app: AppModel
+    let node: NodeID
+    let title: String
+
+    private var except: [String] {
+        if case .apps(_, let e)? = app.graph.node(node)?.kind { return e } else { return [] }
+    }
+    private var rows: [(bundleID: String, name: String, playing: Bool)] {
+        let left = except.map { b in (bundleID: b, name: app.appName(b),
+                                      playing: app.tapCandidates.first { $0.bundleID == b }?.isRunningOutput ?? false) }
+        let others = app.tapCandidates.filter { !except.contains($0.bundleID) }
+            .map { (bundleID: $0.bundleID, name: $0.name, playing: $0.isRunningOutput) }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        return left.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending } + others
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.system(size: 13, weight: .semibold))
+            Text("Captures every app's audio except the ones ticked here. Apps that aren't running stay on the list.")
+                .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(rows, id: \.bundleID) { r in
+                        Toggle(isOn: Binding(
+                            get: { except.contains(r.bundleID) },
+                            set: { on in app.setExclusions(node, on ? except + [r.bundleID] : except.filter { $0 != r.bundleID }) }
+                        )) {
+                            HStack(spacing: 6) {
+                                Text(r.name).font(.system(size: 12))
+                                if r.playing { Circle().fill(Color.green).frame(width: 6, height: 6).help("Playing now") }
+                            }
+                        }
+                        .toggleStyle(.checkbox)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 260)
+            Divider()
+            Text("pancake itself is always left out.")
+                .font(.system(size: 10)).foregroundStyle(.secondary)
+        }
+        .padding(14)
+        .frame(width: 300)
+    }
+}
+
 /// The live readout on a bus card: gain reduction while the compressor works, else the bus peak.
 private struct BusMeter: View {
     @ObservedObject var app: AppModel
@@ -740,8 +857,11 @@ private func addNodeItems(app: AppModel, editor: GraphEditorModel, atCursor: Boo
             }
         }
     }
+    Section("App audio (process taps)") {
+        Button { editor.addAllApps(atCursor: atCursor) } label: { Label("All apps except…", systemImage: "square.grid.2x2") }
+    }
     if !apps.isEmpty {
-        Section("App audio (process taps)") {
+        Section("Single apps") {
             ForEach(apps, id: \.bundleID) { a in
                 Button(a.name + (a.isRunningOutput ? "  ●" : "")) { atCursor ? editor.addTapAtCursor(a) : app.addTapNode(a) }
             }
@@ -785,6 +905,7 @@ private enum NodeGlyph {
         case .tap: return "app.fill"
         case .recorder: return "recordingtape"
         case .bus: return "arrow.triangle.merge"
+        case .apps: return "square.grid.2x2.fill"
         case .output:
             let n = title.lowercased()
             if n.contains("macbook") || n.contains("built-in") || n.contains("built in") { return "laptopcomputer" }

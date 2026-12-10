@@ -167,7 +167,7 @@ struct Record: ParsableCommand {
     static let configuration = CommandConfiguration(abstract: "Record a source to a WAV via a recorder node (proves the recorder path). Stop the app first — one engine at a time.")
     @OptionGroup var verbose: Verbose
     @OptionGroup var config: ConfigOption
-    @Option(name: .long, help: "What to record: 'hub' (everything playing), 'tap:<bundleID>' (one app), or an input device name/UID.") var source: String = "hub"
+    @Option(name: .long, help: "What to record: 'hub' (everything playing), 'tap:<bundleID>' (one app), 'apps' (every app), 'apps-except:<bundleID>,…' (every app but these), or an input device name/UID.") var source: String = "hub"
     @Option(name: .shortAndLong, help: "Seconds to record.") var seconds: Double = 5
     @Option(name: .long, help: "Output WAV path (default: ~/Music/Pancake/…).") var to: String?
 
@@ -181,6 +181,12 @@ struct Record: ParsableCommand {
         if source.lowercased() == "hub" {
             graph.upsert(.hub)
             srcID = Graph.hubID
+            srcChannels = 2
+        } else if source == "apps" || source.hasPrefix("apps-except:") {
+            let except = source == "apps" ? [] : source.dropFirst("apps-except:".count).split(separator: ",").map(String.init)
+            let n = Node.apps(except: except, label: "All apps")
+            graph.upsert(n)
+            srcID = n.id
             srcChannels = 2
         } else if source.hasPrefix("tap:") {
             let bundleID = String(source.dropFirst("tap:".count))

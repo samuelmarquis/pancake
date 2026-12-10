@@ -512,6 +512,7 @@ final class AppModel: ObservableObject {
             switch n.kind {
             case .hub: return "Pancake"
             case .tap(let b): return n.label ?? tapCandidates.first { $0.bundleID == b }?.name ?? b
+            case .apps(_, let except): return allAppsSummary(except)
             default: return n.label ?? id.rawValue
             }
         }
@@ -793,6 +794,44 @@ final class AppModel: ObservableObject {
     func addInputNode(_ d: AudioDevice) { addNode(.input(d.uid, label: d.name)) }
     func addTapNode(_ a: TappableApp) { addNode(.tap(a.bundleID, label: a.name)) }
     func addRecorderNode() { addNode(.recorder()) }
+    func addAllAppsNode() { addNode(.apps(label: "All apps")) }
+
+    // MARK: All apps except…
+
+    /// Set the apps an "all apps except" node leaves out. Not topology: the engine re-points the
+    /// live tap in place, so editing this mid-stream doesn't glitch anything.
+    func setExclusions(_ id: NodeID, _ bundleIDs: [String]) {
+        var g = graph
+        guard case .apps(_, let current)? = g.node(id)?.kind, current != bundleIDs else { return }
+        g.setExclusions(id, bundleIDs)
+        applyEditedGraph(g)
+        Log.info("editor: \(id) leaves out \(bundleIDs)")
+    }
+
+    /// A friendly name for a bundle id, whether or not the app is running: the tap list's name, a
+    /// running app's, the name of the app LaunchServices finds on disk, else the bundle id itself.
+    func appName(_ bundleID: String) -> String {
+        if let n = tapCandidates.first(where: { $0.bundleID == bundleID })?.name { return n }
+        if let n = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID })?.localizedName { return n }
+        if let cached = appNameCache[bundleID] { return cached }
+        var name = bundleID
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            name = FileManager.default.displayName(atPath: url.path)
+            if name.hasSuffix(".app") { name.removeLast(4) }
+        }
+        appNameCache[bundleID] = name
+        return name
+    }
+    private var appNameCache: [String: String] = [:]
+
+    /// "All apps except Discord and Zoom", for the menu's screen-share line.
+    func allAppsSummary(_ except: [String]) -> String {
+        guard !except.isEmpty else { return "All apps" }
+        let names = except.map(appName)
+        let list = names.count <= 2 ? names.joined(separator: " and ")
+            : names.dropLast().joined(separator: ", ") + " and " + names.last!
+        return "All apps except \(list)"
+    }
     func addBusNode() {
         let n = graph.nodes.filter { if case .bus = $0.kind { return true } else { return false } }.count + 1
         addNode(.bus(label: "Bus \(n)"))

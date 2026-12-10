@@ -18,7 +18,7 @@ public final class Engine {
     /// Bundle ids the engine must never build a process tap for: pancake's own processes. Tapping the
     /// process that drives the IOProc creates runaway feedback that bypasses the hub volume/mute; the
     /// Stage's output *is* the Program bus, so tapping it would just be Program again, one hop later.
-    public static let selfBundleIDs: Set<String> = ["com.pancake.app", "com.pancake.stage"]
+    public static let selfBundleIDs: Set<String> = ProcessTap.selfBundleIDs
 
     public struct Configuration {
         /// UID of the virtual device apps play into. The engine reads it.
@@ -225,11 +225,19 @@ public final class Engine {
     public func apply(_ graph: Graph) {
         queue.async { [self] in
             let topologyChanged = !desiredGraph.hasSameTopology(as: graph)
+            let exclusionsChanged = desiredGraph.exclusionsByNode != graph.exclusionsByNode
             desiredGraph = graph
             if topologyChanged || !isRunning {
                 scheduleRebuild(reason: "graph changed")
             } else {
-                recompileMatrix(reason: "gains changed")
+                if exclusionsChanged {
+                    // Not topology: re-point the live all-apps taps at their new exclusion lists, in place.
+                    for (id, except) in graph.exclusionsByNode where wantedTaps[id.rawValue] != nil {
+                        wantedTaps[id.rawValue] = .allExcept(Set(except))
+                    }
+                    reconcileTapProcesses()
+                }
+                recompileMatrix(reason: exclusionsChanged ? "exclusions changed" : "gains changed")
             }
         }
     }
@@ -441,12 +449,14 @@ public final class Engine {
     /// IO stopped cycling while the display was asleep — a dark wake, logged once, not a fault.
     private var watchdogStallWhileDark = false
     private var overloadListener: PropertyListener?
-    /// Live process taps, keyed by bundle id. Created/destroyed on rebuild; reused across them.
+    /// Live process taps, keyed by `ProcessTap.key` (bundle id for an app tap, node id for an
+    /// all-apps-except tap). Created/destroyed on rebuild; reused across them.
     private var taps: [String: ProcessTap] = [:]
-    /// Bundle ids the last rebuild wanted a tap for (whether or not the app was running then), so a
-    /// later launch of one of them is recognised as "now tappable — rebuild".
-    private var wantedTapBundleIDs: [String] = []
-    /// Bundle ids a queued rebuild will (re)create taps for — de-duplicates bursts of process-list events.
+    /// The taps the last rebuild wanted (whether or not the app was running then), by key, so a later
+    /// launch of one of them is recognised as "now tappable — rebuild", and an exclusion edit knows
+    /// what the tap should now leave out.
+    private var wantedTaps: [String: ProcessTap.Target] = [:]
+    /// Tap keys a queued rebuild will (re)create taps for — de-duplicates bursts of process-list events.
     private var tapRebuildPendingFor: Set<String> = []
     private var lastPlugInDuplicates: [String: Int] = [:]
     private var lastRateMismatch: RateMismatch?
@@ -797,73 +807,92 @@ public final class Engine {
 
     // MARK: Build / teardown
 
-    /// Bring the live process taps in line with the graph's `.tap` nodes: create one per app that
-    /// is a live HAL process, reuse ones already made (re-pointed at the app's current processes if
-    /// those changed), destroy the rest. A tap whose app has quit is *kept* — it just yields silence
-    /// until the app is back, when `reconcileTapProcesses` re-points it with no rebuild. Returns the
-    /// live taps in `wanted` order — the order they'll take in the aggregate's tap list and the
-    /// input layout.
-    private func reconcileTaps(wanted: [String]) -> [(bundleID: String, tap: ProcessTap)] {
-        wantedTapBundleIDs = wanted
-        for (bundleID, tap) in taps where !wanted.contains(bundleID) {
-            tap.destroy(); taps[bundleID] = nil
-            Log.info("tap \(bundleID): released")
+    /// Bring the live process taps in line with the graph's tap nodes (`.tap`, `.apps`): create one
+    /// per app that is a live HAL process (an all-apps tap always), reuse ones already made (re-pointed
+    /// at current processes / exclusions if those changed), destroy the rest. A tap whose app has quit
+    /// is *kept* — it just yields silence until the app is back, when `reconcileTapProcesses` re-points
+    /// it with no rebuild. Returns the live taps in `wanted` order — the order they'll take in the
+    /// aggregate's tap list and the input layout.
+    private func reconcileTaps(wanted: [(key: String, target: ProcessTap.Target)]) -> [ProcessTap] {
+        wantedTaps = Dictionary(wanted.map { ($0.key, $0.target) }, uniquingKeysWith: { a, _ in a })
+        for (key, tap) in taps where wantedTaps[key] == nil || !Self.sameKind(wantedTaps[key]!, tap.target) {
+            tap.destroy(); taps[key] = nil
+            Log.info("tap \(key): released")
         }
-        var ordered: [(bundleID: String, tap: ProcessTap)] = []
-        for bundleID in wanted where !ordered.contains(where: { $0.bundleID == bundleID }) {
-            if let existing = taps[bundleID] {
-                if let live = retarget(existing) { ordered.append((bundleID, live)); continue }
-                taps[bundleID] = nil   // couldn't re-point it and couldn't replace it; fall through to a fresh create
+        var ordered: [ProcessTap] = []
+        for (key, target) in wanted where !ordered.contains(where: { $0.key == key }) {
+            if let existing = taps[key] {
+                if let live = retarget(existing) { ordered.append(live); continue }
+                taps[key] = nil   // couldn't re-point it and couldn't replace it; fall through to a fresh create
             }
-            if let tap = ProcessTap.create(bundleID: bundleID, name: "pancake: \(bundleID)") {
-                taps[bundleID] = tap
-                ordered.append((bundleID, tap))
-                Log.info("tap \(bundleID): capturing \(tap.processObjects.count) process(es) (uuid \(tap.uuid))")
+            if let tap = ProcessTap.create(key: key, target: target, name: "pancake: \(target)") {
+                taps[key] = tap
+                ordered.append(tap)
+                Log.info("tap \(key): \(Self.describe(tap)) (uuid \(tap.uuid))")
             }
         }
         return ordered
     }
 
-    /// Point a tap at its app's *current* process family if that changed. Same UUID, so nothing
-    /// holding the tap notices. If the HAL won't take the update, replace the tap (new UUID — the
-    /// caller must then rebuild the aggregate). Returns nil only if neither worked.
+    private static func sameKind(_ a: ProcessTap.Target, _ b: ProcessTap.Target) -> Bool {
+        switch (a, b) {
+        case (.app(let x), .app(let y)): return x == y
+        case (.allExcept, .allExcept): return true
+        default: return false
+        }
+    }
+
+    private static func describe(_ tap: ProcessTap) -> String {
+        switch tap.target {
+        case .app: return "capturing \(tap.processObjects.count) process(es)"
+        case .allExcept: return "capturing \(tap.target), leaving out \(tap.processObjects.count) process(es)"
+        }
+    }
+
+    /// Point a tap at what it should capture *now* — its app's current process family, or (for an
+    /// all-apps tap) the current processes of everything it leaves out, under its current exclusion
+    /// list. Same UUID, so nothing holding the tap notices. If the HAL won't take the update, replace
+    /// the tap (new UUID — the caller must then rebuild the aggregate). Returns nil only if neither worked.
     private func retarget(_ tap: ProcessTap) -> ProcessTap? {
         // A tap from before a coreaudiod restart is a dead ID: don't ask the HAL to update or destroy
         // it (it refuses), just let the caller create a fresh one.
         guard tap.isAlive else {
-            Log.info("tap \(tap.bundleID): tap object is gone (coreaudiod restarted?); will recreate")
+            Log.info("tap \(tap.key): tap object is gone (coreaudiod restarted?); will recreate")
             return nil
         }
-        let family = ProcessTap.processObjects(forBundleID: tap.bundleID)
-        guard !family.isEmpty, family != tap.processObjects else { return tap }   // app gone (keep, silent) or unchanged
-        if tap.update(processObjects: family) {
-            Log.info("tap \(tap.bundleID): now capturing \(family.count) process(es) (in place)")
+        let target = wantedTaps[tap.key] ?? tap.target
+        let objs = ProcessTap.processObjects(for: target)
+        if case .app = target, objs.isEmpty { return tap }               // app gone: keep it, silent
+        guard objs != tap.processObjects || target != tap.target else { return tap }   // unchanged
+        if tap.update(target: target, processObjects: objs) {
+            Log.info("tap \(tap.key): now \(Self.describe(tap)) (in place)")
             return tap
         }
-        Log.warn("tap \(tap.bundleID): HAL refused the in-place update; replacing the tap")
+        Log.warn("tap \(tap.key): HAL refused the in-place update; replacing the tap")
         tap.destroy()
-        guard let fresh = ProcessTap.create(bundleID: tap.bundleID, name: "pancake: \(tap.bundleID)") else { return nil }
-        taps[tap.bundleID] = fresh
+        guard let fresh = ProcessTap.create(key: tap.key, target: target, name: "pancake: \(target)") else { return nil }
+        taps[tap.key] = fresh
         return fresh
     }
 
     /// The HAL's process list changed: an app or one of its helpers launched or quit. Re-point every
-    /// live tap at its app's current processes (in place — no rebuild); if an app we *want* to tap
-    /// but couldn't (it wasn't running) is now tappable, or a tap had to be replaced, rebuild so the
+    /// live tap at its current processes (in place — no rebuild); that's also how an all-apps tap
+    /// keeps leaving out an excluded app's newly spawned helper. If a tap we *want* but couldn't make
+    /// (its app wasn't running) is now makeable, or a tap had to be replaced, rebuild so the
     /// aggregate's tap list catches up.
     private func reconcileTapProcesses() {
         var needRebuild: [String] = []
-        for (bundleID, tap) in taps {
+        for (key, tap) in taps {
             let before = tap.uuid
             if let live = retarget(tap) {
-                if live.uuid != before { needRebuild.append(bundleID) }
+                if live.uuid != before { needRebuild.append(key) }
             } else {
-                taps[bundleID] = nil
-                needRebuild.append(bundleID)
+                taps[key] = nil
+                needRebuild.append(key)
             }
         }
-        for bundleID in wantedTapBundleIDs where taps[bundleID] == nil && !ProcessTap.processObjects(forBundleID: bundleID).isEmpty {
-            needRebuild.append(bundleID)
+        for (key, target) in wantedTaps where taps[key] == nil && ProcessTap.canCreate(target) {
+            needRebuild.append(key)
         }
         guard !needRebuild.isEmpty else { return }
         // Already queued for exactly these taps: the rebuild's max latency guarantees it runs, so don't
@@ -942,8 +971,8 @@ public final class Engine {
                     notes.append("refusing to tap \(bundleID): that's pancake itself — it would feed back. Dropping.")
                     g.remove(node.id)
                 }
-            case .hub, .mic, .program, .recorder, .bus:
-                break   // hub/mic/program handled below; recorders and buses are virtual, always present
+            case .hub, .mic, .program, .recorder, .bus, .apps:
+                break   // hub/mic/program handled below; recorders, buses and all-apps taps are always present
             }
         }
         if g.node(Graph.micID) != nil, present[configuration.micUID] == nil {
@@ -987,18 +1016,28 @@ public final class Engine {
         notes.forEach { Log.info($0) }
         var graph = effective
 
-        // Process taps: create/reuse one for each .tap node whose app is a live HAL process, and
-        // drop the nodes whose app isn't running so the compiler never routes a dead source.
-        let wantedTaps = graph.nodes.compactMap { node -> String? in
-            if case .tap(let bundleID) = node.kind { return bundleID } else { return nil }
+        // Process taps: create/reuse one for each .tap node whose app is a live HAL process and one
+        // per all-apps node, and drop the nodes without a live tap so the compiler never routes a
+        // dead source.
+        let wanted = graph.nodes.compactMap { node -> (key: String, target: ProcessTap.Target)? in
+            switch node.kind {
+            case .tap(let bundleID): return (bundleID, .app(bundleID))
+            case .apps(_, let except): return (node.id.rawValue, .allExcept(Set(except)))
+            default: return nil
+            }
         }
-        let liveTaps = reconcileTaps(wanted: wantedTaps)
-        let liveTapBundleIDs = liveTaps.map(\.bundleID)
-        let liveTapSet = Set(liveTapBundleIDs)
+        let liveTaps = reconcileTaps(wanted: wanted)
+        let liveTapKeys = liveTaps.map(\.key)
+        let liveTapSet = Set(liveTapKeys)
         for node in graph.nodes {
-            if case .tap(let bundleID) = node.kind, !liveTapSet.contains(bundleID) {
+            switch node.kind {
+            case .tap(let bundleID) where !liveTapSet.contains(bundleID):
                 Log.info("tap \(bundleID): app not running; skipping")
                 graph.remove(node.id)
+            case .apps where !liveTapSet.contains(node.id.rawValue):
+                Log.warn("tap \(node.id): couldn't create the all-apps tap; skipping")
+                graph.remove(node.id)
+            default: break
             }
         }
         graph.pruneOrphans()
@@ -1019,7 +1058,7 @@ public final class Engine {
             uid: configuration.aggregateUID,
             name: configuration.aggregateName,
             subDevices: subDevices.map { .init(uid: $0.uid, driftCompensation: $0.uid != main.uid) },
-            taps: liveTaps.map { .init(uid: $0.tap.uuid, driftCompensation: true) },
+            taps: liveTaps.map { .init(uid: $0.uuid, driftCompensation: true) },
             mainSubDeviceUID: main.uid,
             isPrivate: true
         )
@@ -1074,7 +1113,7 @@ public final class Engine {
                 throw ChannelLayout.ResolutionError(description: "unexpected stream format: \(s)")
             }
 
-            let layout = try ChannelLayout.resolve(aggregate: agg, subDevices: fresh, tapBundleIDs: liveTapBundleIDs)
+            let layout = try ChannelLayout.resolve(aggregate: agg, subDevices: fresh, tapKeys: liveTapKeys)
             self.layout = layout
             Log.debug("layout: \(layout)")
 

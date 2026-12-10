@@ -33,10 +33,11 @@ public struct ChannelLayout: Hashable, CustomStringConvertible {
     }
 
     /// `subDevices` must be in `aggregate.fullSubDeviceList` order and contain only devices that
-    /// actually made it into the aggregate. `tapBundleIDs` are the process taps in the aggregate's
-    /// tap-list order; each contributes one input stream, keyed here by its bundle id, appearing in
+    /// actually made it into the aggregate. `tapKeys` are the process taps in the aggregate's
+    /// tap-list order; each contributes one input stream, keyed here by its tap key (bundle id, or
+    /// node id for an all-apps tap), appearing in
     /// the input buffer list *after* every sub-device's input streams.
-    public static func resolve(aggregate: AggregateDevice, subDevices: [AudioDevice], tapBundleIDs: [String] = []) throws -> ChannelLayout {
+    public static func resolve(aggregate: AggregateDevice, subDevices: [AudioDevice], tapKeys: [String] = []) throws -> ChannelLayout {
         var layout = ChannelLayout()
         layout.inputBuffers = aggregate.streamConfiguration(scope: kAudioObjectPropertyScopeInput)
         layout.outputBuffers = aggregate.streamConfiguration(scope: kAudioObjectPropertyScopeOutput)
@@ -70,18 +71,18 @@ public struct ChannelLayout: Hashable, CustomStringConvertible {
         }
         layout.outputs = outputs
 
-        // Inputs: sub-devices first, then one trailing buffer per tap (keyed by bundle id).
+        // Inputs: sub-devices first, then one trailing buffer per tap (keyed by tap key).
         var (inputs, next) = try attributeSubDevices(\.inputStreamChannels, buffers: layout.inputBuffers, label: "input")
-        for bundleID in tapBundleIDs {
+        for key in tapKeys {
             guard next < layout.inputBuffers.count else {
-                throw ResolutionError(description: "input: ran out of aggregate buffers attributing tap \(bundleID); aggregate has \(layout.inputBuffers)")
+                throw ResolutionError(description: "input: ran out of aggregate buffers attributing tap \(key); aggregate has \(layout.inputBuffers)")
             }
             let channels = layout.inputBuffers[next]
-            inputs[bundleID] = (0..<channels).map { Slot(buffer: next, channel: $0) }
+            inputs[key] = (0..<channels).map { Slot(buffer: next, channel: $0) }
             next += 1
         }
         guard next == layout.inputBuffers.count else {
-            throw ResolutionError(description: "input: aggregate has \(layout.inputBuffers.count) buffers but sub-devices + \(tapBundleIDs.count) tap(s) account for \(next) (\(layout.inputBuffers))")
+            throw ResolutionError(description: "input: aggregate has \(layout.inputBuffers.count) buffers but sub-devices + \(tapKeys.count) tap(s) account for \(next) (\(layout.inputBuffers))")
         }
         layout.inputs = inputs
         return layout
