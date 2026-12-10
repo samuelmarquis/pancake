@@ -283,6 +283,7 @@ public final class Engine {
         var recordingSlots: [NodeID: Int] = [:]
         var sampleRate: Double = 0
         var plugInDuplicates: [String: Int] = [:]
+        var rateMismatch: RateMismatch?
     }
     private let snapshot = Snapshot()
     private func updateSnapshot(_ body: (Snapshot) -> Void) { snapshot.lock.lock(); body(snapshot); snapshot.lock.unlock() }
@@ -290,6 +291,10 @@ public final class Engine {
 
     /// HAL plug-ins coreaudiod has registered more than once (see `HALHealth`), as of the last rebuild.
     public var plugInDuplicates: [String: Int] { readSnapshot { $0.plugInDuplicates } }
+
+    /// Sub-devices running at a different rate from the aggregate, as of the last watchdog tick (or
+    /// nil). See `RateMismatch` for why the engine reports this rather than fixing it.
+    public var rateMismatch: RateMismatch? { readSnapshot { $0.rateMismatch } }
 
     // MARK: - Recording (queue only)
 
@@ -444,6 +449,7 @@ public final class Engine {
     /// Bundle ids a queued rebuild will (re)create taps for — de-duplicates bursts of process-list events.
     private var tapRebuildPendingFor: Set<String> = []
     private var lastPlugInDuplicates: [String: Int] = [:]
+    private var lastRateMismatch: RateMismatch?
     /// Recorder node id → its pk_context recorder slot, (re)assigned whenever the matrix compiles.
     private var recorderSlots: [NodeID: Int] = [:]
     /// Bus node id → its pk_context bus slot, likewise. Stable across compiles so the compressor's
@@ -486,7 +492,48 @@ public final class Engine {
         currentState = s
         let rate: Double = { if case .running(let info) = s { return info.sampleRate } else { return 0 } }()
         updateSnapshot { $0.sampleRate = rate }
+        checkSampleRates()
         onStateChange?(s)
+    }
+
+    /// The Pancake driver's devices. All four share one driver rate; the Stage device isn't in the
+    /// aggregate, but the Stage's repeater hop runs through it, so it's checked too.
+    private var driverDeviceUIDs: [String] {
+        [configuration.hubUID, configuration.micUID, configuration.programUID, "PancakeStage_UID"]
+    }
+
+    /// Compare the Pancake driver devices' nominal rate with the aggregate's; log and mirror any
+    /// change. Only *our* devices: a hardware sub-device at another rate keeps working, because the
+    /// aggregate resamples it (measured 2026-12-09: the built-in mic at 44.1 kHz read room noise
+    /// inside a 24 kHz aggregate), while a Pancake device at another rate goes silent. A DAW can
+    /// change the driver's rate at any time (`RateMismatch`), so this runs on every watchdog tick as
+    /// well as on every state change. Returns true if the picture changed.
+    @discardableResult
+    private func checkSampleRates() -> Bool {
+        var found: RateMismatch?
+        if case .running(let info) = currentState, info.sampleRate > 0 {
+            let name = { (id: AudioObjectID, uid: String) in
+                (try? id.getPropertyString(.init(kAudioObjectPropertyName))) ?? uid
+            }
+            var off: [RateMismatch.Device] = []
+            for uid in driverDeviceUIDs {
+                // Two property reads per device, not a full `AudioDevice` (which reads every stream).
+                guard let id = AudioDevice.id(forUID: uid) else { continue }
+                let rate = (try? id.getProperty(.init(kAudioDevicePropertyNominalSampleRate), as: Float64.self)) ?? 0
+                if rate > 0, rate != info.sampleRate { off.append(.init(name: name(id, uid), rate: rate)) }
+            }
+            if !off.isEmpty {
+                let main = info.mainSubDeviceUID
+                let clock = AudioDevice.id(forUID: main).map { name($0, main) } ?? main
+                found = RateMismatch(engineRate: info.sampleRate, clockName: clock, devices: off)
+            }
+        }
+        guard found != lastRateMismatch else { return false }
+        lastRateMismatch = found
+        updateSnapshot { $0.rateMismatch = found }
+        if let found { Log.warn(found.logLine) }
+        else { Log.info("sample rates match again") }
+        return true
     }
 
     /// When the current rebuild-coalescing window started (the first request not yet served).
@@ -1089,6 +1136,7 @@ public final class Engine {
             onStateChange?(currentState)   // republish so the UI's warning follows
         }
         guard case .running(let info) = currentState, let agg = aggregate, let layout else { return }
+        if checkSampleRates() { onStateChange?(currentState) }   // republish so the menu's warning follows
         let cycles = pk_context_cycles(rt)
         let hubPeak = layout.inputs[configuration.hubUID]?.first.map { pk_context_input_peak(rt, UInt32($0.buffer)) } ?? 0
         var outs: [String] = []

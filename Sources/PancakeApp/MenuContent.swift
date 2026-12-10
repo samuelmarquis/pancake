@@ -13,10 +13,22 @@ struct MenuContent: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Sound")
-                .font(.system(size: 15, weight: .bold))
-                .padding(.horizontal, 6)
-                .padding(.top, 2)
+            HStack(spacing: 6) {
+                Text("Sound")
+                    .font(.system(size: 15, weight: .bold))
+                Spacer()
+                if let why = model.rateWarning {
+                    // The whole explanation is the tooltip: the icon is the alarm, not the manual.
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.white, .red)
+                        .help(why)
+                        .accessibilityLabel("Sample rate mismatch")
+                        .accessibilityHint(why)
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.top, 2)
 
             VolumeSlider(model: model)
 
@@ -509,7 +521,7 @@ private struct StageSection: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                if model.stageRunning {
+                if model.stageRunning && model.stageTransition == nil {
                     Circle().fill(Color.green).frame(width: 7, height: 7)
                     Text("on").font(.system(size: 10)).foregroundStyle(.secondary)
                 }
@@ -517,7 +529,14 @@ private struct StageSection: View {
             .padding(.horizontal, 6)
             .padding(.top, 2)
 
-            if model.stageRunning {
+            if let t = model.stageTransition {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small).scaleEffect(0.7).frame(width: 20, height: 16)
+                    Text(t == .stopping ? "Stopping screen share…" : "Starting screen share…")
+                        .font(.system(size: 13)).foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 6).padding(.vertical, 4)
+            } else if model.stageRunning {
                 Text(model.programSourceNames.isEmpty
                      ? "Sharing silence · wire sources into Pancake Program in the graph"
                      : "Sharing \(model.programSourceNames.joined(separator: " + "))")

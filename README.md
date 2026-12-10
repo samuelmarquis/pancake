@@ -143,6 +143,14 @@ Use Audio MIDI Setup to match Pancake's rate to the engine's current rate.
 The four Pancake devices currently share one driver sample rate. This is a
 manual recovery, not automatic rate reconciliation.
 
+The usual cause is a DAW: Ableton Live set to 44.1 kHz and playing through
+Pancake switches the driver to 44.1 kHz every time it opens its audio (found
+2026-12-08), while AirPods can only clock the engine at 48 kHz. Set the DAW to
+the engine's rate. The menu now shows a red ⓘ-style **!** beside "Sound" while
+any Pancake device is at a different rate from the engine; hover it for the
+details. The engine only reports this — it never rewrites the rate, which would
+fight the DAW mid-set.
+
 ## Layout
 
 ```

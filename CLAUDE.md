@@ -289,6 +289,16 @@ ever need to bounce coreaudiod by hand, use the two-name `killall`.
   the hub — Mac left on a silent virtual device (seen 2026-10-13). `Engine.halted` is set first thing
   in `stop()`; `handle`, `scheduleRebuild`, `rebuild` and `recompileMatrix` all check it. Verified:
   the three late callbacks log "(after stop; ignored)" and the speakers stay the default.
+- **A DAW sets the driver's rate, and a mismatch silences Pancake's devices (2026-12-08).** Ableton
+  Live at 44.1 kHz on the Pancake device sets the driver (all four devices share its rate) to 44.1
+  every time it opens its audio; the aggregate stays at the clock's rate (AirPods: 48 kHz only), the
+  HAL never pulls a sub-device back, and Program/Stage go silent — the Discord share had video and no
+  sound, twice. *Hardware* at another rate is fine (the built-in mic at 44.1 kHz read room noise in a
+  24 kHz aggregate: it's resampled); only our driver devices fall silent. The watchdog checks the four
+  driver devices every tick (`RateMismatch`, `Engine.rateMismatch`) and the menu shows a red ! beside
+  "Sound" with the explanation as hover text. Report only, never rewrite the rate: that would fight the
+  DAW, and changing a rate under a running set is the spooky behaviour the owner has ruled out.
+  Verified by setting Pancake to 44.1 kHz with Live closed: warned on the next tick, cleared on 48.
 - **What running costs when nothing is playing, measured 2026-10-01.** The engine's IO never stops,
   and coreaudiod pays for it: 1.6% with no pancake, 9.8% for an aggregate of *just the built-in
   speakers* (the speaker DSP runs whenever the speakers do), 11.4% adding the built-in mic, 14.9%

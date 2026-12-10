@@ -26,12 +26,18 @@ final class AppModel: ObservableObject {
     // Pancake Stage (clean Discord screen-share). It has no configuration: the menu launches and quits
     // the process, and *what* it shares is whatever the graph wires into the Pancake Program node.
     @Published private(set) var stageRunning = false
+    /// Between the menu's Start/Stop click and the Stage actually launching/quitting, so the menu
+    /// answers the click at once instead of showing the old state until it's reopened.
+    @Published private(set) var stageTransition: StageTransition?
+    enum StageTransition { case starting, stopping }
     /// Apps that can be tapped (the graph palette), refreshed off the main thread on launch/quit and
     /// whenever the HAL's process list changes.
     @Published private(set) var tapCandidates: [TappableApp] = []
     /// Set when coreaudiod itself is unhealthy in a way pancake can see (duplicate plug-in
     /// registrations — see `HALHealth`). Shown in the menu with the fix.
     @Published private(set) var coreAudioWarning: String?
+    /// A sub-device running at a different rate from the engine (`RateMismatch`), as hover text.
+    @Published private(set) var rateWarning: String?
     static let stageBundleID = "com.pancake.stage"
 
     /// Whether the app is registered to launch at login (SMAppService).
@@ -108,9 +114,11 @@ final class AppModel: ObservableObject {
         let engineRef = engine
         engine.onStateChange = { [weak self] s in
             let warning = HALHealth.describe(engineRef.plugInDuplicates)   // snapshot read, never waits
+            let rates = engineRef.rateMismatch?.explanation                 // likewise
             Task { @MainActor in
                 self?.state = s
                 if self?.coreAudioWarning != warning { self?.coreAudioWarning = warning }
+                if self?.rateWarning != rates { self?.rateWarning = rates }
             }
         }
         syncFromGraph()
@@ -537,23 +545,50 @@ final class AppModel: ObservableObject {
 
     func startStage() {
         refreshStage()
+        guard !stageRunning, stageTransition == nil else { return }
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.stageBundleID) else {
             Log.warn("stage app not found by bundle id \(Self.stageBundleID); run it once (make run-stage) so LaunchServices registers it")
             return
         }
         let cfg = NSWorkspace.OpenConfiguration()
         cfg.activates = true
-        NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, err in
+        stageTransition = .starting
+        NSWorkspace.shared.openApplication(at: url, configuration: cfg) { [weak self] app, err in
             if let err { Log.warn("launch stage: \(err.localizedDescription)") }
+            let launched = err == nil && app.map { !$0.isTerminated } == true
+            Task { @MainActor in self?.launchFinished(launched) }
         }
         Log.info("menu: starting screen share")
+        settleStageTransitionLater(.starting)
     }
 
     func stopStage() {
-        for app in NSWorkspace.shared.runningApplications where app.bundleIdentifier == Self.stageBundleID {
-            app.terminate()
-        }
+        let apps = NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier == Self.stageBundleID }
+        guard !apps.isEmpty else { refreshStageState(); return }
+        stageTransition = .stopping
+        for app in apps { app.terminate() }
         Log.info("menu: stopping screen share")
+        settleStageTransitionLater(.stopping)
+    }
+
+    /// The launch/terminate notifications normally end a transition; this is the backstop if one
+    /// never comes (a launch that failed, a Stage that refused to quit) so the menu can't stick on
+    /// "Stopping…". It re-reads the truth rather than assuming the click worked.
+    private func settleStageTransitionLater(_ t: StageTransition) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+            guard let self, self.stageTransition == t else { return }
+            Log.warn("screen share still \(t == .starting ? "starting" : "stopping") after 10 s; showing what's actually running")
+            self.stageTransition = nil
+            self.refreshStageState()
+        }
+    }
+
+    /// The launch request came back: either the Stage is up (whichever of this and didLaunch lands
+    /// first ends the transition) or it failed and the menu should say "Start" again.
+    private func launchFinished(_ launched: Bool) {
+        guard stageTransition == .starting else { return }
+        stageTransition = nil
+        if launched { stageRunning = true } else { refreshStageState() }
     }
 
     /// Re-read who's running and which apps are tappable (call when the menu opens).
@@ -562,16 +597,34 @@ final class AppModel: ObservableObject {
     private func observeStageLifecycle() {
         refreshStageState()
         let nc = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
-            let obs = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.refreshStageState() }
+        // Read the app off the notification itself: `runningApplications` can still list the Stage
+        // when its didTerminate arrives, which is how the menu used to keep showing "sharing" after
+        // Stop until it was reopened.
+        for (name, launched) in [(NSWorkspace.didLaunchApplicationNotification, true),
+                                 (NSWorkspace.didTerminateApplicationNotification, false)] {
+            let obs = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                let isStage = app?.bundleIdentifier == Self.stageBundleID
+                Task { @MainActor in self?.stageLifecycleEvent(isStage: isStage, launched: launched) }
             }
             workspaceObservers.append(obs)
         }
     }
 
+    private func stageLifecycleEvent(isStage: Bool, launched: Bool) {
+        guard isStage else { refreshStageState(); return }
+        stageRunning = launched
+        if stageTransition == (launched ? .starting : .stopping) { stageTransition = nil }
+        refreshTapCandidates()
+    }
+
     private func refreshStageState() {
-        stageRunning = NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == Self.stageBundleID }
+        // While a transition is in flight the list can lag the click; the notification settles it.
+        if stageTransition == nil {
+            stageRunning = NSWorkspace.shared.runningApplications.contains {
+                $0.bundleIdentifier == Self.stageBundleID && !$0.isTerminated
+            }
+        }
         refreshTapCandidates()
     }
 
